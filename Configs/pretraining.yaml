@@ -1,15 +1,17 @@
 # Pretraining hyperparameters
 pretrain_batch_size: 2
-pre_alpha: 0.0
+pre_alpha: 0.002
 pretrain_num_workers: 0
 pre_lr: 0.0005
 pre_weight_decay: 5e-5
+
+omic_projection_dim: 8
 
 # Pretraining base layer
 pretrain_base_layer: &pretrain_layer gat
 
 # Pretraining masking parameters
-p: 0.001
+p: 0.00001
 
 # Pretraining text / rna / prot encoder parameters
 pretrain_text_batch_size: 256
@@ -21,8 +23,8 @@ prot_model_name: 'nferruz/ProtGPT2'
 
 # Pretraining internal GNN encoder parameters
 num_omic_feature: 1
-pre_internal_input_dim: 1
-pre_internal_output_dim: 1
+pre_internal_input_dim: 8
+pre_internal_output_dim: 8 # Controls the fused node feature dimension after the internal encoder; this is the input dimension of the pretraining graph encoder.
 pre_internal_encoder_layers: 1
 pre_internal_encoder_dropout: 0.8
 pre_internal_bn: false
@@ -44,8 +46,8 @@ pre_decoder_layers: 2
 pre_decoder_dropout: 0.2
 
 # Pretraining cross fusion parameters
-pre_lm_emb_dim: 1
-pre_cross_fusion_output_dim: 1
+pre_lm_emb_dim: 8
+pre_cross_fusion_output_dim: 8
 
 # Entity mlp dimensions
 entity_mlp_dims: [32,32]

@@ -1,9 +1,11 @@
 import os
 import pandas as pd
 import numpy as np
+from pathlib import Path
 
 import torch
 import torch_geometric.transforms as T
+from tqdm.auto import tqdm
 
 # custom modules
 from CellTOSG_Foundation.utils import tab_printer
@@ -29,10 +31,10 @@ def build_pretrain_model(args, device):
     rna_seq_encoder = RNAGPT_LM(args.rna_seq_lm_model_path, args.rna_model_name, device)
     prot_seq_encoder = ProtGPT_LM(args.prot_model_name, device)
     # Build the internal GNN encoder, graph GNN encoder
-    internal_graph_encoder = GNNEncoder(args.num_omic_feature, args.pre_internal_input_dim, args.pre_internal_output_dim,
+    internal_graph_encoder = GNNEncoder(args.pre_cross_fusion_output_dim, args.pre_internal_input_dim, args.pre_internal_output_dim,
                             num_layers=args.pre_internal_encoder_layers, dropout=args.pre_internal_encoder_dropout,
                             bn=args.pre_internal_bn, layer=args.pre_internal_layer_type, activation=args.pre_internal_encoder_activation)
-    graph_encoder = GNNEncoder(args.num_omic_feature, args.pre_graph_input_dim, args.pre_graph_output_dim,
+    graph_encoder = GNNEncoder(args.pre_internal_output_dim, args.pre_graph_input_dim, args.pre_graph_output_dim,
                         num_layers=args.pre_graph_encoder_layers, dropout=args.pre_graph_encoder_dropout,
                         bn=args.pre_graph_bn, layer=args.pre_graph_layer_type, activation=args.pre_graph_encoder_activation)
     # Build the edge and degree decoder
@@ -45,7 +47,9 @@ def build_pretrain_model(args, device):
                     num_entity=args.num_entity,
                     text_input_dim=args.pre_lm_emb_dim,
                     omic_input_dim=args.num_omic_feature,
+                    omic_fusion_dim=args.omic_projection_dim,
                     cross_fusion_output_dim=args.pre_cross_fusion_output_dim, 
+                    graph_input_dim=args.pre_internal_output_dim,
                     text_encoder=text_encoder,
                     rna_seq_encoder=rna_seq_encoder,
                     prot_seq_encoder=prot_seq_encoder,
@@ -201,7 +205,16 @@ def pretrain_foundation(args, device, xTrain, xTest, x_name_emb, x_desc_emb, x_b
 
     optimizer = torch.optim.Adam(pretrain_model.parameters(), lr=args.pre_lr, weight_decay=args.pre_weight_decay)
 
-    for index in range(0, num_cell, batch_size):
+    total_batches = (num_cell + batch_size - 1) // batch_size
+    batch_progress = tqdm(
+        range(0, num_cell, batch_size),
+        total=total_batches,
+        desc="Pretraining all batches",
+        unit="batch",
+        dynamic_ncols=True,
+    )
+
+    for index in batch_progress:
         if (index + batch_size) < num_cell:
             upper_index = index + batch_size
         else:
@@ -246,6 +259,11 @@ def pretrain_foundation(args, device, xTrain, xTest, x_name_emb, x_desc_emb, x_b
                                 )
             batch_auc_list.append(test_auc)
             batch_acc_list.append(test_ap)
+            batch_progress.set_postfix(
+                loss=f"{avg_loss:.4f}",
+                auc=f"{test_auc:.4f}",
+                ap=f"{test_ap:.4f}",
+            )
 
             if args.use_wandb:
                 wandb.log({
@@ -300,9 +318,7 @@ if __name__ == "__main__":
     
     # Save final configuration for reference
     from utils import save_updated_config
-    args.pretrained_model_save_path = args.pretrained_model_save_path.format(
-    pretrain_base_layer=args.pretrain_base_layer
-    )
+    args.pretrained_model_save_path = args.pretrained_model_save_path.format(**vars(args))
     config_groups['pretraining']['pretrained_model_save_path'] = args.pretrained_model_save_path
     os.makedirs(os.path.dirname(args.pretrained_model_save_path), exist_ok=True)
     config_save_path = os.path.join(os.path.dirname(args.pretrained_model_save_path), 'config.yaml')
@@ -357,18 +373,31 @@ if __name__ == "__main__":
     # )
 
     class FixedDataset:
-        def __init__(self, dataset_root, dataset_output_dir):
-            self.x_train = np.load(f"{dataset_output_dir}/train/expression_matrix.npy")
-            self.x_test = np.load(f"{dataset_output_dir}/test/expression_matrix.npy")
+        def __init__(self, dataset_root, dataset_output_dir, text_dim):
+            dataset_root = Path(dataset_root)
+            dataset_output_dir = Path(dataset_output_dir)
+            self.x_train = np.load(dataset_output_dir / "train" / "expression_matrix.npy")
+            self.x_test = np.load(dataset_output_dir / "test" / "expression_matrix.npy")
             
-            self.edge_index = np.load(f"{dataset_root}/edge_index.npy")
-            self.internal_edge_index = np.load(f"{dataset_root}/internal_edge_index.npy")
-            self.ppi_edge_index = np.load(f"{dataset_root}/ppi_edge_index.npy")
-            self.x_name_emb = np.load(f"{dataset_root}/x_name_emb.npy")
-            self.x_desc_emb = np.load(f"{dataset_root}/x_desc_emb.npy")
-            self.x_bio_emb = np.load(f"{dataset_root}/x_bio_emb.npy")
+            self.edge_index = np.load(dataset_root / "edge_index.npy")
+            self.internal_edge_index = np.load(dataset_root / "internal_edge_index.npy")
+            self.ppi_edge_index = np.load(dataset_root / "ppi_edge_index.npy")
+            self.x_name_emb = self._load_embedding(dataset_root, "x_name_emb", text_dim)
+            self.x_desc_emb = self._load_embedding(dataset_root, "x_desc_emb", text_dim)
+            self.x_bio_emb = self._load_embedding(dataset_root, "x_bio_emb", text_dim)
 
-    dataset = FixedDataset(args.dataset_root, args.dataset_output_dir)
+        @staticmethod
+        def _load_embedding(dataset_root, stem, text_dim):
+            path = dataset_root / f"{stem}.npy"
+            if not path.exists():
+                raise FileNotFoundError(f"Could not find {path}")
+            arr = np.load(path)
+            if arr.ndim == 1:
+                arr = arr.reshape(-1, 1)
+            print(f"[Embedding] Loaded {path} with shape {arr.shape}")
+            return arr
+
+    dataset = FixedDataset(args.dataset_root, args.dataset_output_dir, args.pre_lm_emb_dim)
 
     # Build Pretrain Model
     # os.makedirs(os.path.dirname(args.pretrained_model_save_path), exist_ok=True)
@@ -396,6 +425,10 @@ if __name__ == "__main__":
     internal_edge_index = torch.from_numpy(internal_edge_index).long()
     ppi_edge_index = torch.from_numpy(ppi_edge_index).long()
 
+    for name, emb in [("x_name_emb", x_name_emb), ("x_desc_emb", x_desc_emb), ("x_bio_emb", x_bio_emb)]:
+        if emb.size(-1) != args.pre_lm_emb_dim:
+            raise ValueError(f"{name} has dim {emb.size(-1)}, expected text dim {args.pre_lm_emb_dim}")
+
     args.num_entity = xTrain.shape[1]
     print(f"Number of entities: {args.num_entity}")
 
@@ -410,5 +443,5 @@ if __name__ == "__main__":
 
 
 '''
-python pretrain.py --dataset_output_dir ./Data/pretrain_data
+python pretrain.py --dataset_output_dir ../Data/pretrain_data
 '''

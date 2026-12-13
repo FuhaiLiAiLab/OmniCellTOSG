@@ -331,9 +331,13 @@ class CellTOSG_Class(nn.Module):
         self,
         text_input_dim,
         omic_input_dim,
+        omic_fusion_dim,
         cross_fusion_output_dim,
         pre_input_output_dim,
         final_fusion_output_dim,
+        graph_input_dim,
+        internal_output_dim,
+        graph_output_dim,
         num_class,
         num_entity,
         linear_hidden_dims,
@@ -353,11 +357,12 @@ class CellTOSG_Class(nn.Module):
         self.name_linear_transform = nn.Linear(text_input_dim, text_input_dim)
         self.desc_linear_transform = nn.Linear(text_input_dim, text_input_dim)
         self.seq_linear_transform = nn.Linear(text_input_dim, text_input_dim)
-        self.omic_linear_transform = nn.Linear(omic_input_dim, omic_input_dim)
-        self.cross_modal_fusion = nn.Linear(text_input_dim * 3 + omic_input_dim, cross_fusion_output_dim)
+        self.omic_linear_transform = nn.Linear(omic_input_dim, omic_fusion_dim)
+        self.cross_modal_fusion = nn.Linear(text_input_dim * 3 + omic_fusion_dim, cross_fusion_output_dim)
         self.pre_transform = nn.Linear(pre_input_output_dim, pre_input_output_dim)
         self.fusion = nn.Linear(cross_fusion_output_dim + pre_input_output_dim, final_fusion_output_dim)
-        self.internal_transform = nn.Linear(pre_input_output_dim, omic_input_dim)
+        self.internal_transform = nn.Linear(internal_output_dim, graph_input_dim)
+        self.omic_residual_transform = nn.Linear(omic_input_dim, graph_input_dim)
 
         # Add MLP layers for entity interaction flow
         dims = [num_entity] + entity_mlp_dims + [num_entity]
@@ -376,7 +381,7 @@ class CellTOSG_Class(nn.Module):
 
         # ========================= Graph Readout Layer Configuration =========================
         # Linear transformation for single-value output
-        self.readout = nn.Linear(final_fusion_output_dim, 1)
+        self.readout = nn.Linear(graph_output_dim, 1)
         # Build multi-layer perceptron with configurable architecture
         layers = []
         current_dim = num_entity
@@ -413,6 +418,7 @@ class CellTOSG_Class(nn.Module):
         self.pre_transform.reset_parameters()
         self.fusion.reset_parameters()
         self.internal_transform.reset_parameters()
+        self.omic_residual_transform.reset_parameters()
 
         # Reset entity MLP layers
         for mlp in self.entity_mlp_layers:
@@ -465,8 +471,9 @@ class CellTOSG_Class(nn.Module):
         # Apply internal graph convolution with residual connection
         # import pdb; pdb.set_trace()
         internal_output = self.internal_encoder(fused_features, internal_edge_index)
-        internal_output = self.internal_transform(internal_output)
-        z = internal_output + x  # Residual connection
+        internal_transformed = self.internal_transform(internal_output)
+        omic_residual = self.omic_residual_transform(x)
+        z = internal_transformed + omic_residual  # Projected residual connection
 
         # # ********************** MLP Information Flow *************************
         # # Reshape: (batch*num_entity, feature) → (batch, num_entity)

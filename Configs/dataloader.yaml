@@ -1,6 +1,6 @@
 # Dataset loading parameters
 # dataset_root: '../OmniCellTOSG/CellTOSG_dataset_v2'
-dataset_root: '/storage1/fs1/fuhai.li/Active/tianqi.x/OmniCellTOSG/CellTOSG_dataset_v2'
+dataset_root: './Data/dataset_8D'
 extract_mode: 'train'
 tissue_general: null
 tissue: null

@@ -36,10 +36,10 @@ def build_pretrain_model(args, device):
     rna_seq_encoder = RNAGPT_LM(args.rna_seq_lm_model_path, args.rna_model_name, device)
     prot_seq_encoder = ProtGPT_LM(args.prot_model_name, device)
     # Build the internal GNN encoder, graph GNN encoder
-    internal_graph_encoder = GNNEncoder(args.num_omic_feature, args.pre_internal_input_dim, args.pre_internal_output_dim,
+    internal_graph_encoder = GNNEncoder(args.pre_cross_fusion_output_dim, args.pre_internal_input_dim, args.pre_internal_output_dim,
                             num_layers=args.pre_internal_encoder_layers, dropout=args.pre_internal_encoder_dropout,
                             bn=args.pre_internal_bn, layer=args.pre_internal_layer_type, activation=args.pre_internal_encoder_activation)
-    graph_encoder = GNNEncoder(args.num_omic_feature, args.pre_graph_input_dim, args.pre_graph_output_dim,
+    graph_encoder = GNNEncoder(args.pre_internal_output_dim, args.pre_graph_input_dim, args.pre_graph_output_dim,
                         num_layers=args.pre_graph_encoder_layers, dropout=args.pre_graph_encoder_dropout,
                         bn=args.pre_graph_bn, layer=args.pre_graph_layer_type, activation=args.pre_graph_encoder_activation)
     # Build the edge and degree decoder
@@ -52,7 +52,9 @@ def build_pretrain_model(args, device):
                     num_entity=args.num_entity,
                     text_input_dim=args.pre_lm_emb_dim,
                     omic_input_dim=args.num_omic_feature,
+                    omic_fusion_dim=args.omic_projection_dim,
                     cross_fusion_output_dim=args.pre_cross_fusion_output_dim, 
+                    graph_input_dim=args.pre_internal_output_dim,
                     text_encoder=text_encoder,
                     rna_seq_encoder=rna_seq_encoder,
                     prot_seq_encoder=prot_seq_encoder,
@@ -77,9 +79,13 @@ def build_model(args, device):
     # Build the downstream task model
     model = CellTOSG_Class(text_input_dim=args.train_lm_emb_dim,
                     omic_input_dim=args.num_omic_feature,
+                    omic_fusion_dim=args.omic_projection_dim,
                     cross_fusion_output_dim=args.train_cross_fusion_output_dim,
                     pre_input_output_dim=args.pre_input_output_dim,
                     final_fusion_output_dim=args.final_fusion_output_dim,
+                    graph_input_dim=args.train_graph_input_dim,
+                    internal_output_dim=args.train_internal_output_dim,
+                    graph_output_dim=args.train_graph_output_dim,
                     num_class=args.num_class,
                     num_entity=args.num_entity,
                     linear_hidden_dims=args.train_linear_hidden_dims,
@@ -207,18 +213,21 @@ def train_model(train_dataset_loader, current_cell_num, num_entity, name_embeddi
         edge_index = Variable(data.all_edge_index, requires_grad=False).to(device)
         label = Variable(data.label, requires_grad=False).to(device)
 
-        # import pdb; pdb.set_trace()
         # Use pretrained model to get the embedding
-        z = pretrain_model.internal_encoder(x, internal_edge_index) + x
+        name_emb = pretrain_model.name_linear_transform(name_embeddings).clone()
+        name_emb = name_emb.repeat(current_cell_num, 1)
+        desc_emb = pretrain_model.desc_linear_transform(desc_embeddings).clone()
+        desc_emb = desc_emb.repeat(current_cell_num, 1)
+        bio_emb = pretrain_model.seq_linear_transform(seq_embeddings).clone()
+        bio_emb = bio_emb.repeat(current_cell_num, 1)
+        omic_emb = pretrain_model.omic_linear_transform(x).clone()
+        merged_emb = torch.cat([name_emb, desc_emb, bio_emb, omic_emb], dim=-1)
+        cross_x = pretrain_model.cross_modal_fusion(merged_emb)
+        internal_output = pretrain_model.internal_encoder(cross_x, internal_edge_index)
+        omic_residual = pretrain_model.omic_residual_transform(x)
+        z = internal_output + omic_residual
         # ********************** MLP Information Flow *************************
-        # Reshape: (batch*num_entity, feature) → (batch, num_entity)
-        z = z.view(current_cell_num, num_entity, -1).squeeze(-1)
-        # Apply MLP on entity dimension
-        for mlp in pretrain_model.entity_mlp_layers:
-            z = mlp(z)
-        z = pretrain_model.layer_norm(z)
-        # Expand and flatten: (batch, num_entity) → (batch*num_entity, 1)
-        z = z.reshape(-1, 1)
+        z = pretrain_model.apply_entity_mlp(z, current_cell_num, num_entity)
         # **********************************************************************
         pre_x = pretrain_model.encoder.get_embedding(z, ppi_edge_index, mode='last') # mode='cat'
         output, ypred = model(x, pre_x, edge_index, internal_edge_index, ppi_edge_index, num_entity, name_embeddings, desc_embeddings, seq_embeddings, current_cell_num)
@@ -248,16 +257,20 @@ def test_model(test_dataset_loader, current_cell_num, num_entity, name_embedding
         edge_index = Variable(data.all_edge_index, requires_grad=False).to(device)
         label = Variable(data.label, requires_grad=False).to(device)
         # Use pretrained model to get the embedding
-        z = pretrain_model.internal_encoder(x, internal_edge_index) + x
+        name_emb = pretrain_model.name_linear_transform(name_embeddings).clone()
+        name_emb = name_emb.repeat(current_cell_num, 1)
+        desc_emb = pretrain_model.desc_linear_transform(desc_embeddings).clone()
+        desc_emb = desc_emb.repeat(current_cell_num, 1)
+        bio_emb = pretrain_model.seq_linear_transform(seq_embeddings).clone()
+        bio_emb = bio_emb.repeat(current_cell_num, 1)
+        omic_emb = pretrain_model.omic_linear_transform(x).clone()
+        merged_emb = torch.cat([name_emb, desc_emb, bio_emb, omic_emb], dim=-1)
+        cross_x = pretrain_model.cross_modal_fusion(merged_emb)
+        internal_output = pretrain_model.internal_encoder(cross_x, internal_edge_index)
+        omic_residual = pretrain_model.omic_residual_transform(x)
+        z = internal_output + omic_residual
         # ********************** MLP Information Flow *************************
-        # Reshape: (batch*num_entity, feature) → (batch, num_entity)
-        z = z.view(current_cell_num, num_entity, -1).squeeze(-1)
-        # Apply MLP on entity dimension
-        for mlp in pretrain_model.entity_mlp_layers:
-            z = mlp(z)
-        z = pretrain_model.layer_norm(z)
-        # Expand and flatten: (batch, num_entity) → (batch*num_entity, 1)
-        z = z.reshape(-1, 1)
+        z = pretrain_model.apply_entity_mlp(z, current_cell_num, num_entity)
         # **********************************************************************
         pre_x = pretrain_model.encoder.get_embedding(z, ppi_edge_index, mode='last') # mode='cat'
         output, ypred = model(x, pre_x, edge_index, internal_edge_index, ppi_edge_index, num_entity, name_embeddings, desc_embeddings, seq_embeddings, current_cell_num)
@@ -499,9 +512,8 @@ if __name__ == "__main__":
         'Configs/training.yaml'
     )
 
-    args.pretrained_model_save_path = args.pretrained_model_save_path.format(
-        pretrain_base_layer=args.pretrain_base_layer
-    )
+    args.pretrained_model_save_path = args.pretrained_model_save_path.format(**vars(args))
+    config_groups.setdefault('pretraining', {})['pretrained_model_save_path'] = args.pretrained_model_save_path
 
     # Set internal and graph layer types to the same base layer type
     args.train_internal_layer_type = args.train_base_layer
@@ -534,7 +546,7 @@ if __name__ == "__main__":
         print("[Info] Using extracted data from:", data_dir)
 
         class FixedDataset:
-            def __init__(self, dataset_root, dataset_output_dir):
+            def __init__(self, dataset_root, dataset_output_dir, text_dim):
                 dataset_output_dir = Path(dataset_output_dir)
                 dataset_root = Path(dataset_root)
 
@@ -547,11 +559,22 @@ if __name__ == "__main__":
                 self.edge_index = np.load(dataset_root / "edge_index.npy")
                 self.internal_edge_index = np.load(dataset_root / "internal_edge_index.npy")
                 self.ppi_edge_index = np.load(dataset_root / "ppi_edge_index.npy")
-                self.x_name_emb = np.load(dataset_root / "x_name_emb.npy")
-                self.x_desc_emb = np.load(dataset_root / "x_desc_emb.npy")
-                self.x_bio_emb = np.load(dataset_root / "x_bio_emb.npy")
+                self.x_name_emb = self._load_embedding(dataset_root, "x_name_emb", text_dim)
+                self.x_desc_emb = self._load_embedding(dataset_root, "x_desc_emb", text_dim)
+                self.x_bio_emb = self._load_embedding(dataset_root, "x_bio_emb", text_dim)
 
-        dataset = FixedDataset(args.dataset_root, args.dataset_output_dir)
+            @staticmethod
+            def _load_embedding(dataset_root, stem, text_dim):
+                path = dataset_root / f"{stem}.npy"
+                if not path.exists():
+                    raise FileNotFoundError(f"Could not find {path}")
+                arr = np.load(path)
+                if arr.ndim == 1:
+                    arr = arr.reshape(-1, 1)
+                print(f"[Embedding] Loaded {path} with shape {arr.shape}")
+                return arr
+
+        dataset = FixedDataset(args.dataset_root, args.dataset_output_dir, args.train_lm_emb_dim)
 
         # Graph feature
         xTr = dataset.x_train
@@ -636,6 +659,10 @@ if __name__ == "__main__":
     x_name_emb = torch.from_numpy(x_name_emb).float().to(device)
     x_desc_emb = torch.from_numpy(x_desc_emb).float().to(device)
     x_bio_emb = torch.from_numpy(x_bio_emb).float().to(device)
+
+    for name, emb in [("x_name_emb", x_name_emb), ("x_desc_emb", x_desc_emb), ("x_bio_emb", x_bio_emb)]:
+        if emb.size(-1) != args.train_lm_emb_dim:
+            raise ValueError(f"{name} has dim {emb.size(-1)}, expected text dim {args.train_lm_emb_dim}")
 
     # load graph into torch tensor
     xTr = torch.from_numpy(xTr).float().to(device)

@@ -64,12 +64,14 @@ def load_config(config_path: str) -> Dict[str, Any]:
     
     # Dataset parameters
     type_map.update({
-        'data_root': str, 'extract_mode': str, 'tissue_general': str, 'tissue': str,
+        'dataset_root': str, 'data_root': str, 'extract_mode': str, 'tissue_general': str, 'tissue': str,
         'suspension_type': str, 'cell_type': str, 'disease_name': str, 'gender': str,
         'task': str, 'label_column': str, 'dataset_output_dir': str,
         'shuffle': bool, 'stratified_balancing': bool, 'train_text': bool, 'train_bio': bool,
         'sample_ratio': float, 'sample_size': int, 'random_state': int, 'correction_method': str
     })
+
+    type_map['omic_projection_dim'] = int
     
     # Pretraining parameters
     type_map.update({
@@ -182,6 +184,7 @@ def parse_command_line_overrides() -> Dict[str, Any]:
     
     # ================================ DATA LOADING PARAMETERS ================================
     # Dataset parameters
+    parser.add_argument('--dataset_root', type=str, help='Root directory for dataset')
     parser.add_argument('--data_root', type=str, help='Root directory for dataset')
     parser.add_argument('--categories', type=str, help='Dataset categories')
     parser.add_argument('--tissue_general', type=str, help='General tissue type')
@@ -202,6 +205,8 @@ def parse_command_line_overrides() -> Dict[str, Any]:
     parser.add_argument('--train_bio', type=lambda x: x.lower() == 'true', help='Whether to train bio embeddings')
     parser.add_argument('--correction_method', type=str, help='Batch correction method')
     parser.add_argument('--dataset_output_dir', type=str, help='Dataset output directory')
+
+    parser.add_argument('--omic_projection_dim', type=int, help='Projected omic feature dimension')
     
     # ================================ PRETRAINING PARAMETERS ================================
     # Pretraining hyperparameters
@@ -363,7 +368,7 @@ def load_and_merge_configs(*config_paths: str) -> Tuple[argparse.Namespace, dict
         print()
         apply_overrides_to_config_groups(config_groups, overrides)
 
-    merged_config = merge_configs(*raw_configs, overrides)
+    merged_config = merge_configs(*raw_configs, overrides=overrides)
     return merged_config, config_groups
 
 def save_updated_config(config_groups: dict, output_path: str):
@@ -383,7 +388,6 @@ def apply_overrides_to_config_groups(config_groups: Dict[str, dict], overrides: 
             if key in group:
                 group[key] = value
                 matched = True
-                break
         if not matched:
             # If not found in any group, default to the first one
             first_group = list(config_groups.keys())[0]
@@ -396,8 +400,7 @@ def apply_overrides_to_config_groups(config_groups: Dict[str, dict], overrides: 
         training_cfg["train_graph_layer_type"] = base_layer
     
     pretrain_cfg = config_groups.get("pretraining", {})
-    pretrain_path = pretrain_cfg.get("pretrained_model_save_path")
-    pretrain_layer = pretrain_cfg.get("pretrain_base_layer")  # From training config
-    if pretrain_path and "{pretrain_base_layer}" in pretrain_path and pretrain_layer:
-        # Format the pretrain path with the base layer type
-        pretrain_cfg["pretrained_model_save_path"] = pretrain_path.format(pretrain_base_layer=pretrain_layer)
+    pretrain_layer = pretrain_cfg.get("pretrain_base_layer")
+    if pretrain_layer:
+        pretrain_cfg["pre_internal_layer_type"] = pretrain_layer
+        pretrain_cfg["pre_graph_layer_type"] = pretrain_layer

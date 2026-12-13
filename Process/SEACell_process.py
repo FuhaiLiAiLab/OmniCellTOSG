@@ -1,388 +1,653 @@
-import os
-import numpy as np
-import pandas as pd
-import scanpy as sc
-import SEACells
-import matplotlib.pyplot as plt
+"""Donor-isolated SEACells. Scientific dependencies are loaded on demand."""
 import argparse
-from SEACells.cpu import SEACellsCPU
-# from SEACells.gpu import SEACellsGPU
-from scipy.stats import mode
-import scipy.sparse as sp
+import csv
+import hashlib
+import json
+import logging
+import os
+import re
+from pathlib import Path
+import sys
+import time
+import uuid
+from contextlib import contextmanager
 
-def write_flag_file(base_dir, subdir, file_name, suffix, reason=None):
+VERSION = "donor-counts-optimized"
+UNKNOWN = {"", "unknown", "nan", "none", "null", "na", "n/a", "not available", "not applicable"}
+DEFAULT_OBS = ["dataset_id", "cell_type", "development_stage", "disease", "sex",
+               "suspension_type", "tissue", "tissue_general"]
 
-    flag_dir = os.path.join(base_dir, subdir, os.path.dirname(file_name))
-    os.makedirs(flag_dir, exist_ok=True)
-    raw_file_name = os.path.basename(file_name)
-    flag_path = os.path.join(flag_dir, os.path.splitext(raw_file_name)[0] + suffix)
-    with open(flag_path, "w") as f:
-        if reason:
-            f.write(str(reason).strip() + "\n")
-        else:
-            f.write("DONE\n")
-    print(f"[INFO] Wrote flag file: {flag_path}")
 
-def create_meta_cells(ad, out_dir, file_name, target_obs, keep_all_obs, donor_obs_keys, input_data_is_log_normalized):
-
-    raw_file_name = os.path.basename(file_name)
-    file_str = os.path.splitext(raw_file_name)[0]  # Extract only the file name without path
-    print(f"Processing {file_str}...")
-
-    relative_dir = os.path.dirname(file_name)  # Extract the relative directory once
-    meta_cells_out_dir = os.path.join(out_dir, "meta_cells", relative_dir)
-    os.makedirs(meta_cells_out_dir, exist_ok=True)
-    output_file = os.path.join(meta_cells_out_dir, f"{file_str}_SEACells.h5ad")
-
-    if target_obs not in ad.obs.columns:
-        print(f"Skipping {file_name}: target_obs '{target_obs}' not found in ad.obs")
-        print("N_METACELLS=SKIPPED_MISSING_OBS")
-        return ("SKIPPED_MISSING_OBS", 0, "missing target_obs", None)
-
-    if not ad.obs_names.is_unique:
-        print("obs_names not unique, fixing...")
-        ad.obs_names_make_unique()
-
-    # Minimum cell count check
-    CELLS_PER_METACELL = 200
-    MIN_METACELLS = 5
-    if ad.n_obs < CELLS_PER_METACELL * MIN_METACELLS:
-        msg = f"SKIPPED_TOO_FEW_CELLS ({ad.n_obs})"
-        print(msg)
-        print("N_METACELLS=" + msg)
-        return ("SKIPPED_TOO_FEW_CELLS", 0, msg, None)
-
-    # Maximum cell count check
-    MAX_CELLS = 150000
-    if ad.n_obs > MAX_CELLS:
-        msg = f"SKIPPED_TOO_MANY_CELLS ({ad.n_obs})"
-        print(msg)
-        print("N_METACELLS=" + msg)
-        return ("SKIPPED_TOO_MANY_CELLS", 0, msg, None)
-
-    input_data_is_log_normalized = str(input_data_is_log_normalized).lower() in {"true","1","t","yes"}
-
-    # Handle raw based on input_data_is_log_normalized
-    def _max_val(mat):
-        """Return the maximum value from a dense or sparse matrix as float."""
-        return float(mat.max()) if sp.issparse(mat) else float(np.max(mat))
-
-    def _check_if_integer_counts(mat, sample=500_000, tol=1e-6):
-        """
-        Randomly sample elements and check if they look like integer counts.
-        Returns True if >98% of sampled values are within `tol` of the nearest integer.
-        """
-        arr = mat.data if sp.issparse(mat) else np.asarray(mat).ravel()
-        if arr.size == 0:
-            return True
-        n = min(sample, arr.size)
-        idx = np.random.choice(arr.size, n, replace=False)
-        frac = np.abs(arr[idx] - np.rint(arr[idx]))
-        return (frac < tol).mean() > 0.98
-
-    # Handle raw based on whether input data is log-normalized
-    if input_data_is_log_normalized:
-        print("Input data is log-normalized. Checking consistency with `ad.raw`...")
-
-        # Check that raw exists
-        if ad.raw is None:
-            raise ValueError(
-                "Input is log-normalized, but `ad.raw` is missing.\n"
-                "`create_meta_cells` expects `ad.raw` to store the matrix that will be "
-                "aggregated for SEACells (for example, raw or summed counts)."
-            )
-        raw_max = _max_val(ad.raw.X)
-        x_max = _max_val(ad.X)
-        print(f"Max value in raw: {raw_max}")
-        print(f"Max value in X:   {x_max}")
-
-        # Check if `ad.raw` looks like count data
-        if not _check_if_integer_counts(ad.raw.X):
-            reason = "RAW_NOT_INTEGER_LIKE (created from ad.X)"
-            print(f"WARNING: `ad.raw` does not appear to contain integer-like counts. "
-                "Ensure `ad.raw` stores true rawcounts; "
-                "it will be used for SEACell aggregation.")
-            write_flag_file(out_dir, ".fail", file_name, ".fail", reason)
-
-        # Sanity check for scale consistency
-        if x_max >= raw_max:
-            print("WARNING: X.max >= raw.max — this suggests `X` may not be log-transformed, "
-                "or `ad.raw` may not contain raw counts. Proceed with caution.")
-
-        print("`ad.raw` and `X` check complete. No modifications will be made to `X`.")
-
-    else:
-        print("Input data is raw counts. Checking or creating `ad.raw`...")
-
-        if ad.raw is None:
-            print("`ad.raw` not found. Creating from `ad.X` (assumed to be raw counts).")
-            ad.raw = ad.copy()
-            if not _check_if_integer_counts(ad.raw.X):
-                reason = "RAW_NOT_INTEGER_LIKE (created from ad.X)"
-                print(f"WARNING: `ad.raw` does not appear to contain integer-like counts. "
-                    "Ensure `ad.raw` stores true rawcounts; "
-                    "it will be used for SEACell aggregation.")
-                write_flag_file(out_dir, ".fail", file_name, ".fail", reason)
-        else:
-            print("`ad.raw` exists.")
-            if not _check_if_integer_counts(ad.raw.X):
-                reason = "RAW_NOT_INTEGER_LIKE (created from ad.X)"
-                print(f"WARNING: `ad.raw` does not appear to contain integer-like counts. "
-                    "Ensure `ad.raw` stores true rawcounts; "
-                    "it will be used for SEACell aggregation.")
-                write_flag_file(out_dir, ".fail", file_name, ".fail", reason)
-        
-        print("Proceeding with normalization/log1p for visualization only.")
-        sc.pp.normalize_total(ad, target_sum=1e4, inplace=True)
-        sc.pp.log1p(ad)
-        print("Normalization and log1p transformation completed.")
-
-    print(f"Min value in raw: {np.min(ad.raw.X)}")
-    print(f"Max value in raw: {np.max(ad.raw.X)}")
-
-    print(f"Min value in X: {np.min(ad.X)}")
-    print(f"Max value in X: {np.max(ad.X)}")
-
-    # Perform dimensionality reduction and clustering on X
-    # Highly variable genes
-    sc.pp.highly_variable_genes(ad, n_top_genes=1500)
-    sc.tl.pca(ad, n_comps=50, use_highly_variable=True)
-
-    # neighbors & UMAP on PCA space
-    sc.pp.neighbors(ad, use_rep='X_pca')
-    sc.tl.umap(ad)
-
-    # metrics output directory
-    meta_cell_metrics_out_dir = os.path.join(out_dir, "meta_cell_metrics", relative_dir)
-    os.makedirs(meta_cell_metrics_out_dir, exist_ok=True)
-    metrics_output_path = os.path.join(meta_cell_metrics_out_dir, file_str)
-
-    # Debugging outputs
-    print(f"DEBUG: file_name = {file_name}")
-    # print(f"DEBUG: relative_dir = {relative_dir}")
-    # print(f"DEBUG: meta_cells_out_dir = {meta_cells_out_dir}")
-    # print(f"DEBUG: meta_cell_metrics_out_dir = {meta_cell_metrics_out_dir}")
-    # print(f"DEBUG: metrics_output_path = {metrics_output_path}")
-
-    # Save UMAP plot with user-specified target_obs
-    if target_obs in ad.obs.columns:
-        sc.pl.scatter(ad, basis='umap', color=target_obs, frameon=False)
-        plt.savefig(metrics_output_path + "_UMAP.png", dpi=300)
-        plt.close()
-
-    # Metacell analysis using SEACells
-    n_SEACells = ad.n_obs // CELLS_PER_METACELL
-    print(f"Creating {n_SEACells} metacells from {ad.n_obs} cells")
-
-    try:
-        model = SEACellsCPU(ad, build_kernel_on='X_pca', n_SEACells=n_SEACells,
-                            n_waypoint_eigs=10, convergence_epsilon=1e-3)
-        model.construct_kernel_matrix()
-        model.initialize_archetypes()
-        model.fit(min_iter=10, max_iter=100)
-    except Exception as e:
-        msg = f"SEACELLS_FAILED ({str(e)})"
-        print(msg)
-        print("N_METACELLS=SKIPPED_SEACELL_FAILED")
-        return ("FAILED", 0, msg, None)
-
-    # Assign metacells
-    hard_assignments = model.get_hard_assignments()
-    ad.obs['SEACell'] = hard_assignments['SEACell']
-
-    SEACells.plot.plot_2D(ad, key='X_umap', colour_metacells=True, save_as=metrics_output_path+"_meta_cell_UMAP.png")
-    
-    # Summarize SEACells
-    SEACell_ad = SEACells.core.summarize_by_SEACell(ad, SEACells_label='SEACell', summarize_layer='raw')
-    
-
-    print(f"Min value in raw: {np.min(ad.raw.X)}")
-    print(f"Max value in raw: {np.max(ad.raw.X)}")
-
-    print(f"Min value in X: {np.min(ad.X)}")
-    print(f"Max value in X: {np.max(ad.X)}")
-
-    print(f"Min value in SEACell X: {np.min(SEACell_ad.X)}")
-    print(f"Max value in SEACell X: {np.max(SEACell_ad.X)}")
-
-    n_raw_per_meta = ad.obs['SEACell'].value_counts()
-    SEACell_ad.obs['n_raw_cells'] = (
-        pd.Index(SEACell_ad.obs_names).map(n_raw_per_meta).fillna(0).astype(int)
-    )
-
-    # Assign metadata
-    if str(keep_all_obs).strip().lower() == "true":
-        columns_to_keep = list(ad.obs.columns)
-        print(f"[INFO] Keeping ALL obs columns ({len(columns_to_keep)} columns).\nColumns: {columns_to_keep}")
-    else:
-        default_cols = [
-            "dataset_id", "cell_type", "development_stage", "disease",
-            "sex", "suspension_type", "tissue", "tissue_general"
-        ]
-        columns_to_keep = [c for c in default_cols if c in ad.obs.columns]
-        print(f"[INFO] Keeping DEFAULT obs columns: {columns_to_keep}")
-
-    donor_col = None
-    for key in donor_obs_keys:
-        if key in ad.obs.columns:
-            donor_col = key
-            print(f"[INFO] Found donor key '{donor_col}' in ad.obs.")
+def atomic_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False, indent=2, allow_nan=False)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(10):
+        try:
+            os.replace(tmp, path)
             break
-    if donor_col is None:
-        msg = f"DONOR_KEY_NOT_FOUND ({donor_obs_keys})"
-        write_flag_file(out_dir, ".fail", file_name, ".fail", msg)
-        raise ValueError(f"None of the donor_obs_keys {donor_obs_keys} found in ad.obs!")
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.025)
 
-    if donor_col not in columns_to_keep:
-        columns_to_keep = [donor_col] + columns_to_keep
-        
-    sex_col = None
-    for c in ["sex"]:
-        if c in ad.obs.columns:
-            sex_col = c
-            break
-    if sex_col is None:
-        print("[WARNING] No sex column found ('sex'). Sex will not be assigned by donor.")
-    else:
-        if sex_col not in columns_to_keep:
-            columns_to_keep.append(sex_col)
 
-    def _mode_value(s: pd.Series):
-        m = s.mode(dropna=True)
-        return m.iloc[0] if not m.empty else np.nan
+def read_json(path):
+    for attempt in range(10):
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except PermissionError:
+            # Windows replacement/read sharing can transiently deny access.
+            if attempt == 9:
+                raise
+            time.sleep(0.025)
 
-    # Aggregate metadata per metacell
-    for col in columns_to_keep:
-        if col in ad.obs.columns and col != sex_col:
-            agg = ad.obs.groupby("SEACell")[col].agg(_mode_value)
-            SEACell_ad.obs[col] = agg.reindex(SEACell_ad.obs_names).values
 
-    if sex_col is not None:
-        donor_to_sex = ad.obs.groupby(donor_col)[sex_col].agg(_mode_value)
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
-        if donor_col in SEACell_ad.obs.columns:
-            seacell_donor = SEACell_ad.obs[donor_col]
-        else:
-            seacell_donor = ad.obs.groupby("SEACell")[donor_col].agg(_mode_value).reindex(SEACell_ad.obs_names)
 
-        SEACell_ad.obs[sex_col] = seacell_donor.map(donor_to_sex).values
+def normalize_donor(value, unknown=UNKNOWN):
+    import pandas as pd
+    if pd.isna(value):
+        return "unknown"
+    value = str(value).strip()
+    return "unknown" if value.lower() in unknown else value
 
-    SEACell_ad.obs["raw_file"] = raw_file_name
 
-    # Map cell name → index
-    obs_index_map = {name: i for i, name in enumerate(ad.obs_names)}
-    # Get raw indices per SEACell
-    raw_groups = ad.obs.groupby("SEACell").groups  # dict: {metacell → [cell names]}
+def select_donor(obs, keys, unknown=UNKNOWN):
+    fallback = None
+    for key in keys:
+        if key not in obs:
+            continue
+        values = obs[key].map(lambda v: normalize_donor(v, unknown)).astype(str)
+        if fallback is None:
+            fallback = (key, values)
+        if (values != "unknown").any():
+            return key, values
+    if fallback is None:
+        raise ValueError("DONOR_COLUMN_NOT_FOUND: " + str(keys))
+    return fallback
 
-    SEACell_ad.obs["raw_file_indices"] = [
-        ",".join(str(obs_index_map[name]) for name in raw_groups.get(mc, []))
-        for mc in SEACell_ad.obs_names
-    ]
 
-    # Final obs columns
-    final_cols = ["n_raw_cells", "raw_file", "raw_file_indices"] + columns_to_keep
-    SEACell_ad.obs = SEACell_ad.obs[final_cols]
+def validate_counts(matrix, chunk=1_000_000, tol=1e-6):
+    import numpy as np
+    import scipy.sparse as sp
+    if len(matrix.shape) != 2 or min(matrix.shape) == 0:
+        return False, "empty matrix"
+    if matrix.dtype.kind not in "iuf":
+        return False, "not real numeric"
+    values = matrix.data if sp.issparse(matrix) else np.asarray(matrix).reshape(-1)
+    positive = False
+    for start in range(0, values.size, chunk):
+        block = values[start:start + chunk]
+        if not np.isfinite(block).all():
+            return False, "NaN or Inf"
+        if (block < 0).any():
+            return False, "negative values"
+        if matrix.dtype.kind == "f" and (np.abs(block - np.rint(block)) > tol).any():
+            return False, "noninteger values"
+        positive |= bool((block > 0).any())
+    return (True, "integer-like") if positive else (False, "all zero")
 
-    print(f"[INFO] Retained obs columns: {final_cols}")
 
-    # Save processed h5ad
-    SEACell_ad.write(output_file)
+def same_counts(left, right):
+    import numpy as np
+    import scipy.sparse as sp
+    lm, ln = left
+    rm, rn = right
+    if lm.shape != rm.shape:
+        return False
+    order = rn.get_indexer(ln)
+    if (order < 0).any():
+        return False
+    # Bound dense temporary storage as well as sparse comparison work.
+    chunk = max(1, min(256, 1_000_000 // max(1, lm.shape[1])))
+    for start in range(0, lm.shape[0], chunk):
+        a = sp.csr_matrix(lm[start:start + chunk], dtype=np.float64)
+        b = sp.csr_matrix(rm[start:start + chunk], dtype=np.float64)[:, order]
+        diff = a - b
+        if diff.nnz and np.max(np.abs(diff.data)) > 1e-6:
+            return False
+    return True
 
-    print(f"N_METACELLS={SEACell_ad.n_obs}")
 
-    # Compute evaluation metrics
-    if target_obs in ad.obs.columns:
-        SEACell_purity = SEACells.evaluate.compute_celltype_purity(ad, target_obs)
-        SEACell_purity.to_csv(metrics_output_path + '_purity.csv')
+def choose_counts(ad):
+    candidates = []
+    if "counts" in ad.layers:
+        candidates.append(("layer:counts", ad.layers["counts"], ad.var))
+    candidates.append(("X", ad.X, ad.var))
+    if ad.raw is not None:
+        candidates.append(("raw", ad.raw.X, ad.raw.var))
+    if "raw" in ad.layers:
+        candidates.append(("layer:raw", ad.layers["raw"], ad.var))
+    checks, good = [], []
+    for name, matrix, var in candidates:
+        valid, reason = validate_counts(matrix)
+        if not var.index.is_unique:
+            valid, reason = False, "duplicate gene names"
+        checks.append(dict(source=name, valid=valid, reason=reason, n_genes=matrix.shape[1]))
+        if valid:
+            good.append((name, matrix, var))
+    if not good:
+        return None, checks, "COUNTS_NOT_FOUND"
+    first = good[0]
+    for other in good[1:]:
+        if not same_counts((first[1], first[2].index), (other[1], other[2].index)):
+            return None, checks, "COUNTS_AMBIGUOUS"
+    return first, checks, None
 
-    compactness = SEACells.evaluate.compactness(ad, 'X_pca')
-    separation = SEACells.evaluate.separation(ad, 'X_pca', nth_nbr=1)
 
-    compactness.to_csv(metrics_output_path + '_compactness.csv')
-    separation.to_csv(metrics_output_path + '_separation.csv')
-
-    return ("OK", int(SEACell_ad.n_obs), None, output_file)
-
-def _flag_path(base_dir: str, subdir: str, file_name: str, suffix: str) -> str:
-    flag_dir = os.path.join(base_dir, subdir, os.path.dirname(file_name))
-    raw_file_name = os.path.basename(file_name)
-    return os.path.join(flag_dir, os.path.splitext(raw_file_name)[0] + suffix)
-
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--file", type=str, required=True, help="Input .h5ad file")
-    parser.add_argument("--in_dir", type=str, required=True, help="Input directory")
-    parser.add_argument("--out_dir", type=str, required=True, help="Output directory")
-    parser.add_argument("--target_obs", type=str, required=True, help="Column name in obs for UMAP color and purity calculation")
-    parser.add_argument(
-        "--keep_all_obs",
-        type=str,
-        required=True,
-        choices=["True", "False"],
-        help="If True, keep all obs columns in metacell output; if False, keep only standard metadata"
-    )
-    parser.add_argument(
-        "--donor_obs_keys",
-        type=str,
-        nargs="+",
-        required=True,
-        help="One or more candidate obs columns that identify donors"
-    )
-    parser.add_argument("--input_data_is_log_normalized", type=str, required=True, choices=["True", "False"],
-                        help="Indicate if input data is already log-normalized")
-    args = parser.parse_args()
-
-    done_path = _flag_path(args.out_dir, ".done", args.file, ".done")
-    fail_path = _flag_path(args.out_dir, ".fail", args.file, ".fail")
-
-    if os.path.exists(done_path):
-        print(f"[INFO] Skip because done exists: {done_path}")
-        print("N_METACELLS=SKIPPED_ALREADY_DONE")
-        raise SystemExit(0)
-
-    if os.path.exists(fail_path):
-        print(f"[INFO] Skip because fail exists: {fail_path}")
-        print("N_METACELLS=SKIPPED_ALREADY_FAILED")
-        raise SystemExit(0)
-
+@contextmanager
+def measure(totals, key, group=None):
+    start = time.perf_counter()
     try:
-        # Read input file
-        ad = sc.read(os.path.join(args.in_dir, args.file))
+        yield
+    finally:
+        elapsed = time.perf_counter() - start
+        totals[key] = totals.get(key, 0.0) + elapsed
+        if group is not None:
+            group[key] = group.get(key, 0.0) + elapsed
 
-        # Run metacell processing ONCE and get status
-        status, n_meta, reason, out_path = create_meta_cells(
-            ad, args.out_dir, args.file, args.target_obs, args.keep_all_obs, args.donor_obs_keys, args.input_data_is_log_normalized
-        )
 
-        if status == "OK":
-            # Double-check the output actually exists
-            if out_path and os.path.exists(out_path):
-                write_flag_file(args.out_dir, ".done", args.file, ".done", f"N_METACELLS={n_meta}")
+def group_positions(codes, n_groups):
+    """Stable cell positions for all groups, computed once and shared by obs/QC."""
+    import numpy as np
+    codes = np.asarray(codes)
+    if codes.ndim != 1 or codes.dtype.kind not in "iu" or (codes < 0).any() or (codes >= n_groups).any():
+        raise ValueError("ASSIGNMENT_CHECK_FAILED: invalid group codes")
+    order = np.argsort(codes, kind="stable")
+    return np.split(order, np.cumsum(np.bincount(codes, minlength=n_groups))[:-1])
+
+
+def aggregate_codes(counts, codes, n_groups, expected_totals=None):
+    import numpy as np
+    import scipy.sparse as sp
+    codes = np.asarray(codes)
+    if (codes.ndim != 1 or len(codes) != counts.shape[0] or codes.dtype.kind not in "iu"
+            or n_groups < 1 or (codes < 0).any() or (codes >= n_groups).any()):
+        raise ValueError("ASSIGNMENT_CHECK_FAILED: invalid assignments")
+    if (np.bincount(codes, minlength=n_groups) == 0).any():
+        raise ValueError("ASSIGNMENT_CHECK_FAILED: empty groups")
+    counts = sp.csr_matrix(counts, dtype=np.float64)
+    membership = sp.csr_matrix((np.ones(len(codes)), (codes, np.arange(len(codes)))),
+                               shape=(n_groups, len(codes)))
+    summed = (membership @ counts).tocsr()
+    if expected_totals is None:
+        expected_totals = np.asarray(counts.sum(axis=0)).ravel()
+    if not np.allclose(np.asarray(summed.sum(axis=0)).ravel(), expected_totals, rtol=1e-12, atol=1e-6):
+        raise ValueError("COUNTS_SUM_MISMATCH")
+    return summed
+
+
+def aggregate_counts(counts, labels):
+    import numpy as np
+    import pandas as pd
+    codes, names = pd.factorize(np.asarray(labels, dtype=object), sort=False)
+    summed = aggregate_codes(counts, codes, len(names))
+    return summed, codes, names
+
+
+def write_assignment_cache(path, info_path, fingerprint, rows, codes, fit_info):
+    """Persist assignments only; token couples the archive to its commit record."""
+    import numpy as np
+    path = Path(path)
+    token = uuid.uuid4().hex
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    try:
+        with tmp.open("wb") as f:
+            # No compression CPU overhead, and no counts/obs/var copies on disk.
+            np.savez(f, rows=np.asarray(rows, dtype=np.int64), codes=np.asarray(codes, dtype=np.int32),
+                     token=np.asarray(token), fingerprint=np.asarray(fingerprint))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        atomic_json(info_path, dict(token=token, fingerprint=fingerprint, fit=fit_info))
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def read_assignment_cache(path, info_path, fingerprint, expected_rows):
+    import numpy as np
+    info = read_json(info_path)
+    with np.load(path, allow_pickle=False) as data:
+        if (info["fingerprint"] != fingerprint or str(data["fingerprint"].item()) != fingerprint
+                or str(data["token"].item()) != info["token"]
+                or not np.array_equal(data["rows"], expected_rows)):
+            raise ValueError("Checkpoint input/commit mismatch")
+        codes = data["codes"].copy()
+    n_requested = info["fit"]["n_requested"]
+    if (codes.ndim != 1 or len(codes) != len(expected_rows) or codes.dtype.kind not in "iu"
+            or not len(codes) or (codes < 0).any() or (codes >= n_requested).any()):
+        raise ValueError("Invalid checkpoint assignments")
+    if not np.array_equal(np.unique(codes), np.arange(int(codes.max()) + 1)):
+        raise ValueError("Noncontiguous checkpoint assignments")
+    return codes, info["fit"]
+
+
+def stack_groups(groups, gene_names):
+    """Direct stacking is valid only when all groups use identical gene order."""
+    import pandas as pd
+    import scipy.sparse as sp
+    columns = groups[0][1].columns
+    for matrix, obs, genes in groups:
+        if not genes.equals(gene_names) or matrix.shape != (len(obs), len(gene_names)):
+            raise ValueError("ASSIGNMENT_CHECK_FAILED: gene order/shape mismatch")
+        if not obs.columns.equals(columns):
+            raise ValueError("ASSIGNMENT_CHECK_FAILED: obs columns mismatch")
+    matrix = sp.vstack([g[0] for g in groups], format="csr")
+    obs = pd.concat([g[1] for g in groups], axis=0)
+    if not obs.index.is_unique:
+        raise ValueError("ASSIGNMENT_CHECK_FAILED: duplicate metacell IDs")
+    return matrix, obs
+
+
+def atomic_h5ad(ad, path):
+    path = Path(path)
+    tmp = path.with_name(path.stem + f".{os.getpid()}.tmp.h5ad")
+    ad.write_h5ad(tmp)
+    os.replace(tmp, path)
+
+
+def clean_obs(obs):
+    import pandas as pd
+    for col in obs:
+        if obs[col].dtype == object or isinstance(obs[col].dtype, pd.CategoricalDtype):
+            obs[col] = obs[col].map(lambda v: "" if pd.isna(v) else str(v)).astype(str)
+    return obs
+
+
+def cleanup_assignment_cache(directory):
+    """Remove only assignment archives and numbered commit records, nonrecursively."""
+    directory = Path(directory)
+    if directory.is_symlink():
+        raise OSError("Refusing to clean a symlinked cache directory")
+    deleted, freed, errors = 0, 0, []
+    for path in directory.iterdir():
+        if not re.fullmatch(r"\d+(?:\.assignments\.npz|\.json)", path.name):
+            continue
+        try:
+            size = path.lstat().st_size
+            path.unlink()  # never follows symlinks or removes nested directories
+            deleted += 1
+            freed += size
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(dict(file=path.name, message=repr(exc)))
+    return dict(status="failed" if errors else "removed", deleted_files=deleted,
+                freed_bytes=freed, errors=errors)
+
+
+def process(args):
+    import anndata as an
+    import numpy as np
+    import pandas as pd
+    import scanpy as sc
+    import scipy.sparse as sp
+    from SEACells.cpu import SEACellsCPU
+
+    rel = Path(args.file)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError("--file must be relative to --in_dir without '..'")
+    source = Path(args.in_dir) / rel
+    reports = Path(args.out_dir) / "reports" / rel.parent / rel.stem
+    reports.mkdir(parents=True, exist_ok=True)
+    output = Path(args.out_dir) / "meta_cells" / rel.parent / (rel.stem + "_SEACells.h5ad")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    result = dict(version=VERSION, file=rel.as_posix(), status="FAILED", events=[], groups=[],
+                  n_metacells=0, n_cells_input=0, n_cells_used=0, n_cells_unknown=0,
+                  n_cells_skipped=0, n_cells_failed=0, retryable=False, output_file=None)
+    timings = result["timings_seconds"] = {}
+    caches = None
+
+    def event(code, message, donor=None, severity="WARNING", n_cells=None):
+        item = dict(code=code, message=str(message), donor_id=donor, severity=severity,
+                    n_cells=n_cells, time=time.time())
+        result["events"].append(item)
+        logging.log(logging.ERROR if severity == "ERROR" else logging.WARNING, "%s: %s", code, message)
+        with (reports / "events.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    def finish():
+        if result["status"] == "FAILED":
+            result["n_cells_failed"] = result["n_cells_input"] - result["n_cells_used"] - result["n_cells_skipped"]
+        result.update(elapsed_seconds=time.time() - started, finished_at=time.time())
+        if result["groups"]:
+            group_rows = [{**{k: v for k, v in g.items() if k != "timings_seconds"},
+                           **{"timing_" + k + "_seconds": v for k, v in g.get("timings_seconds", {}).items()}}
+                          for g in result["groups"]]
+            with (reports / "groups.csv").open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=sorted(set().union(*(g.keys() for g in group_rows))))
+                writer.writeheader()
+                writer.writerows(group_rows)
+        eligible = (caches is not None and result["status"] in {"SUCCESS", "PARTIAL_SUCCESS"}
+                    and result["n_cells_failed"] == 0 and not result["retryable"]
+                    and result["output_file"] is not None and output.is_file())
+        keep_cache = getattr(args, "keep_assignment_cache", False)
+        result["cache_cleanup"] = dict(status="pending" if eligible and not keep_cache else "retained",
+            reason="explicit_keep" if keep_cache else "output_not_final" if not eligible else "completed_file")
+
+        def persist_result():
+            atomic_json(reports / "result.json", result)
+            if args.result_json and Path(args.result_json).resolve() != (reports / "result.json").resolve():
+                atomic_json(args.result_json, result)
+
+        # Final h5ad and BOTH result records must be committed before removing recovery data.
+        persist_result()
+        if eligible and not keep_cache:
+            try:
+                with measure(timings, "cache_cleanup"):
+                    result["cache_cleanup"] = cleanup_assignment_cache(caches)
+            except OSError as exc:
+                result["cache_cleanup"] = dict(status="failed", message=repr(exc))
+            if result["cache_cleanup"]["status"] == "failed":
+                warning = dict(code="CACHE_CLEANUP_FAILED", severity="WARNING", donor_id=None,
+                    message=str(result["cache_cleanup"]), n_cells=None, time=time.time())
+                result["events"].append(warning)
+                logging.warning("CACHE_CLEANUP_FAILED: %s", warning["message"])
+                try:
+                    with (reports / "events.jsonl").open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(warning) + "\n")
+                except OSError:
+                    logging.exception("Unable to append cache cleanup warning")
             else:
-                write_flag_file(args.out_dir, ".fail", args.file, ".fail",
-                                "FAIL_REASON=OUTPUT_MISSING_AFTER_OK")
-        else:
-            # failed or skipped; record reason
-            write_flag_file(args.out_dir, ".fail", args.file, ".fail",
-                            f"FAIL_REASON={reason or status}")
+                logging.info("CACHE_CLEANUP_DONE %s", result["cache_cleanup"])
+            # Housekeeping/reporting errors must not invalidate an already committed output.
+            result.update(elapsed_seconds=time.time() - started, finished_at=time.time())
+            try:
+                persist_result()
+            except OSError:
+                logging.exception("Unable to update cleanup result; original completion records remain valid")
+        print(f"N_METACELLS={result['n_metacells']}\nFILE_STATUS={result['status']}", flush=True)
+        return result
 
-    except Exception as e:
-        # Catch any unexpected crash and mark as fail
-        write_flag_file(args.out_dir, ".fail", args.file, ".fail",
-                        f"FAIL_REASON=UNCAUGHT_EXCEPTION: {repr(e)}")
-        raise  # keep traceback in Slurm logs
+    try:
+        stat = source.stat()
+        config = {k: v for k, v in vars(args).items()
+                  if k not in {"result_json", "out_dir", "keep_assignment_cache"}}
+        fingerprint = digest([VERSION, digest(Path(__file__).read_text(encoding="utf-8")),
+                              str(source.resolve()), stat.st_size, stat.st_mtime_ns, config])
+        result["fingerprint"] = fingerprint
+        with measure(timings, "read_input"):
+            ad = sc.read_h5ad(source)
+        result["n_cells_input"] = ad.n_obs
+        if args.target_obs not in ad.obs:
+            event("TARGET_OBS_MISSING", f"{args.target_obs} absent; purity report omitted")
+        if not ad.n_obs or not ad.n_vars:
+            event("EMPTY_INPUT", "No cells or genes")
+            result["status"] = "SKIPPED"
+            return finish()
+        if not ad.var_names.is_unique or (ad.raw is not None and not ad.raw.var_names.is_unique):
+            event("DUPLICATE_GENE_NAMES", "Gene identifiers must be unique", severity="ERROR")
+            result["n_cells_failed"] = ad.n_obs
+            return finish()
+        if not ad.obs_names.is_unique:
+            event("DUPLICATE_CELL_NAMES", "Made internal names unique; preserved original row indices")
+            ad.obs_names_make_unique()
+        donor_col, donors = select_donor(ad.obs, args.donor_obs_keys,
+                                         UNKNOWN | {s.strip().lower() for s in args.unknown_values})
+        ad.obs[donor_col] = donors.to_numpy()
+        result.update(donor_column=donor_col, n_cells_unknown=int((donors == "unknown").sum()))
+        if result["n_cells_unknown"]:
+            event("UNKNOWN_DONOR_PRESENT", "Modeled within this file only; may mix real individuals",
+                  "unknown", n_cells=result["n_cells_unknown"])
+        with measure(timings, "counts_validation"):
+            selected, checks, error = choose_counts(ad)
+        result["counts_checks"] = checks
+        if error:
+            event(error, "No unambiguous counts source; see counts_checks", severity="ERROR")
+            result["n_cells_failed"] = ad.n_obs
+            return finish()
+        counts_source, full_counts, var = selected
+        full_counts = sp.csr_matrix(full_counts, dtype=np.float64)
+        var = var.copy()
+        # Modeling only needs obs from the original object now. Drop unused X,
+        # raw and layers before allocating donor kernels (often the largest cost).
+        ad = an.AnnData(obs=ad.obs.copy())
+        del selected
+        result["counts_source"] = counts_source
+        keep = list(ad.obs.columns) if args.keep_all_obs == "True" else [c for c in DEFAULT_OBS if c in ad.obs]
+        keep = [c for c in dict.fromkeys([donor_col] + keep)
+                if c not in {"SEACell", "n_raw_cells", "raw_file", "raw_file_indices"}]
+        caches = reports / "groups" / fingerprint
+        caches.mkdir(parents=True, exist_ok=True)
+        outputs = []
+        used = np.zeros(full_counts.shape[0], dtype=bool)
+        expected_gene_totals = np.zeros(full_counts.shape[1], dtype=np.float64)
+        with measure(timings, "donor_preparation"):
+            # One full-file row reduction. No donor matrix copy just to find zeros.
+            zero_library = np.asarray(full_counts.sum(axis=1)).ravel() == 0
+            donor_codes, donor_names = pd.factorize(donors.to_numpy(), sort=False)
+            donor_positions = group_positions(donor_codes, len(donor_names))
+        file_id = digest([args.input_namespace, str(source.resolve())])[:16]
+        for number, (donor, rows) in enumerate(zip(donor_names, donor_positions)):
+            zero = zero_library[rows]
+            if zero.any():
+                event("ZERO_COUNT_CELLS", "Excluded zero-library cells before modeling", donor, n_cells=int(zero.sum()))
+                result["n_cells_skipped"] += int(zero.sum())
+                rows = rows[~zero]
+            n = len(rows)
+            group = dict(donor_id=donor, n_cells=n, status="FAILED", n_metacells=0)
+            result["groups"].append(group)
+            logging.info("DONOR_START donor=%s cells=%d", donor, n)
+            if n < args.min_donor_cells:
+                group.update(status="SKIPPED", reason="DONOR_TOO_SMALL")
+                result["n_cells_skipped"] += n
+                event("DONOR_TOO_SMALL", f"{n} < {args.min_donor_cells}", donor, n_cells=n)
+                continue
+            cache = caches / f"{number}.assignments.npz"
+            info = caches / f"{number}.json"
+            begin, stage = time.time(), "preprocess"
+            group_timings = group["timings_seconds"] = {}
+            model = model_ad = counts = weights = stored = None
+            try:
+                k = min(n - 1, max(args.min_metacells, int(np.floor(n / args.cells_per_metacell + 0.5))))
+                group["n_requested"] = k
+                codes, fit_info = None, None
+                if cache.exists() and info.exists():
+                    try:
+                        with measure(timings, "checkpoint_read", group_timings):
+                            codes, fit_info = read_assignment_cache(cache, info, fingerprint, rows)
+                            if fit_info["n_requested"] != k:
+                                raise ValueError("Checkpoint metacell request mismatch")
+                        logging.info("DONOR_RESUME donor=%s", donor)
+                    except Exception as exc:
+                        codes = fit_info = None
+                        event("ASSIGNMENT_CACHE_INVALID", f"Recomputing donor: {exc!r}", donor)
+                resumed = codes is not None
+                group["resumed"] = resumed
+                with measure(timings, "donor_slice", group_timings):
+                    counts = full_counts[rows]  # exactly one counts row slice per donor
+                    donor_obs = ad.obs.iloc[rows]
+                if not resumed:
+                    with measure(timings, "preprocessing", group_timings):
+                        expressed = np.asarray((counts > 0).sum(axis=0)).ravel() > 0
+                        if expressed.sum() < 4:
+                            raise ValueError("INSUFFICIENT_FEATURES: fewer than four expressed genes")
+                        # Sparse column slicing already owns its data; no second .copy().
+                        model_ad = an.AnnData(counts[:, expressed], obs=donor_obs[[]].copy(),
+                                              var=var.loc[expressed].copy())
+                        sc.pp.normalize_total(model_ad, target_sum=1e4)
+                        sc.pp.log1p(model_ad)
+                        sc.pp.highly_variable_genes(model_ad, n_top_genes=min(1500, model_ad.n_vars))
+                        n_pcs = min(50, n - 1, int(model_ad.var.highly_variable.sum()) - 1)
+                        if n_pcs < 2:
+                            raise ValueError("INSUFFICIENT_FEATURES: too few variable genes")
+                        seed = (args.seed + number) % (2 ** 32 - 1)
+                        np.random.seed(seed)
+                        sc.tl.pca(model_ad, n_comps=n_pcs, use_highly_variable=True, random_state=seed)
+                        if not np.isfinite(model_ad.obsm["X_pca"]).all() or np.var(model_ad.obsm["X_pca"]) == 0:
+                            raise ValueError("INSUFFICIENT_FEATURES: invalid or constant PCA")
+                    stage = "fit"
+                    # Palantir removes the first eigenvector before sampling.
+                    # Older samplers allocate floor(k / n_components) columns;
+                    # requesting more components than waypoints yields zero columns.
+                    waypoint_eigs = min(10, n_pcs, n - 2, k + 1)
+                    group["n_waypoint_eigs"] = waypoint_eigs
+                    model = SEACellsCPU(model_ad, build_kernel_on="X_pca", n_SEACells=k,
+                        n_waypoint_eigs=waypoint_eigs, n_neighbors=min(15, n - 2),
+                        convergence_epsilon=args.convergence_epsilon)
+                    with measure(timings, "kernel", group_timings):
+                        model.construct_kernel_matrix()
+                    with measure(timings, "initialization", group_timings):
+                        model.initialize_archetypes()
+                    fit_warnings = []
+                    with measure(timings, "fit", group_timings):
+                        try:
+                            model.fit(min_iter=args.min_iter, max_iter=args.max_iter)
+                        except RuntimeWarning as exc:
+                            if "not converged" not in str(exc).lower() or getattr(model, "A_", None) is None:
+                                raise
+                            group["converged"] = False
+                            event("MAX_ITER_REACHED", str(exc), donor, n_cells=n)
+                            fit_warnings.append(result["events"][-1])
+                        else:
+                            group["converged"] = True
+                    stage = "validate"
+                    with measure(timings, "assignments", group_timings):
+                        weights = model.A_
+                        stored = weights.data if sp.issparse(weights) else np.asarray(weights)
+                        if weights.shape != (k, n) or not np.isfinite(stored).all() or (stored < -1e-8).any():
+                            raise ValueError("ASSIGNMENT_CHECK_FAILED: invalid soft weights")
+                        if not np.allclose(np.asarray(weights.sum(axis=0)), 1, atol=1e-4):
+                            raise ValueError("ASSIGNMENT_CHECK_FAILED: assignment weights do not sum to one")
+                        labels = model.get_hard_assignments()["SEACell"].reindex(model_ad.obs_names)
+                        codes, names = pd.factorize(labels.to_numpy(), sort=False)
+                        if (codes < 0).any() or len(codes) != n:
+                            raise ValueError("ASSIGNMENT_CHECK_FAILED: missing labels")
+                    fit_info = dict(n_requested=k, converged=group["converged"], warnings=fit_warnings)
+                else:
+                    group["converged"] = fit_info["converged"]
+                    result["events"].extend(fit_info.get("warnings", []))
+                stage = "validate"
+                n_meta = int(codes.max()) + 1
+                with measure(timings, "aggregation", group_timings):
+                    raw_totals = np.asarray(counts.sum(axis=0)).ravel()
+                    summed = aggregate_codes(counts, codes, n_meta, expected_totals=raw_totals)
+                with measure(timings, "metadata", group_timings):
+                    positions = group_positions(codes, n_meta)
+                    sizes = np.asarray([len(p) for p in positions])
+                    meta_obs = pd.DataFrame(index=[f"{file_id}:d{number}:m{i}" for i in range(n_meta)])
+                    meta_obs["n_raw_cells"] = sizes
+                    meta_obs["raw_file"] = rel.as_posix()
+                    meta_obs["raw_file_indices"] = [",".join(map(str, rows[p])) for p in positions]
+                    for col in keep:
+                        values = donor_obs[col]
+                        if col == donor_col:
+                            meta_obs[col] = donor
+                        elif col == "sex" and donor != "unknown" and values.dropna().nunique() > 1:
+                            meta_obs[col] = ""
+                            event("METADATA_CONFLICT", "Conflicting sex within donor; left blank", donor)
+                        else:
+                            modes = [values.iloc[p].mode(dropna=True) for p in positions]
+                            meta_obs[col] = [m.iloc[0] if len(m) else np.nan for m in modes]
+                    if args.target_obs in donor_obs:
+                        annotations = donor_obs[args.target_obs]
+                        purity, coverage = [], []
+                        for p in positions:
+                            subset = annotations.iloc[p]
+                            known = subset.dropna()
+                            purity.append(float(known.value_counts().max() / len(known)) if len(known) else None)
+                            coverage.append(float(len(known) / len(subset)))
+                        atomic_json(caches / f"{number}.purity.json", dict(metacell_ids=meta_obs.index.tolist(),
+                                    purity=purity, annotation_coverage=coverage))
+                        valid = [p for p in purity if p is not None]
+                        group["mean_purity"] = float(np.mean(valid)) if valid else None
+                    if donor_obs[donor_col].nunique() != 1 or sizes.sum() != n or used[rows].any():
+                        raise ValueError("ASSIGNMENT_CHECK_FAILED")
+                    meta_obs = clean_obs(meta_obs)
+                if not resumed:
+                    with measure(timings, "checkpoint_write", group_timings):
+                        write_assignment_cache(cache, info, fingerprint, rows, codes, fit_info)
+                group.update(status="SUCCESS", n_metacells=n_meta, min_size=int(sizes.min()),
+                    median_size=float(np.median(sizes)), max_size=int(sizes.max()),
+                    elapsed_seconds=time.time() - begin)
+                outputs.append((summed, meta_obs, var.index))
+                expected_gene_totals += raw_totals
+                used[rows] = True
+                result["n_cells_used"] += n
+                logging.info("DONOR_DONE donor=%s metacells=%d timings=%s", donor, n_meta, group_timings)
+            except Exception as exc:
+                message = str(exc)
+                code = message.split(":", 1)[0] if message.startswith(("INSUFFICIENT_FEATURES", "ASSIGNMENT_CHECK_FAILED", "COUNTS_SUM_MISMATCH")) else {
+                    "preprocess": "PREPROCESS_FAILED", "fit": "SEACELLS_FIT_FAILED", "validate": "GROUP_OUTPUT_FAILED"}[stage]
+                group.update(reason=code, elapsed_seconds=time.time() - begin)
+                result["n_cells_failed"] += n
+                event(code, repr(exc), donor, "ERROR", n)
+                logging.exception("Donor failed")
+                if isinstance(exc, (MemoryError, OSError)):
+                    result["retryable"] = True
+            finally:
+                # Release kernel/assignment matrices before processing the next donor.
+                model = model_ad = counts = weights = stored = None
+                import gc
+                gc.collect()
+        if not outputs:
+            result["status"] = "FAILED" if result["n_cells_failed"] else "SKIPPED"
+            return finish()
+        with measure(timings, "merge"):
+            matrix, obs = stack_groups(outputs, var.index)
+            merged = an.AnnData(matrix, obs=obs, var=var)
+        with measure(timings, "final_validation"):
+            if int(merged.obs.n_raw_cells.sum()) != int(used.sum()):
+                raise ValueError("ASSIGNMENT_CHECK_FAILED: size mismatch")
+            if not np.allclose(np.asarray(merged.X.sum(axis=0)).ravel(), expected_gene_totals,
+                               rtol=1e-12, atol=1e-6):
+                raise ValueError("COUNTS_SUM_MISMATCH: merged output")
+        merged.uns["seacell_processing"] = dict(version=VERSION, counts_source=counts_source,
+            fingerprint=fingerprint, donor_column=donor_col, config_json=json.dumps(config, sort_keys=True),
+            unknown_donor_may_mix_individuals=bool(result["n_cells_unknown"]))
+        with measure(timings, "output_write"):
+            atomic_h5ad(merged, output)
+        result.update(n_metacells=merged.n_obs, output_file=str(output.resolve()),
+            status="PARTIAL_SUCCESS" if result["n_cells_failed"] or result["n_cells_skipped"] else "SUCCESS")
+    except Exception as exc:
+        result["retryable"] = isinstance(exc, (OSError, MemoryError))
+        event("UNEXPECTED_ERROR", repr(exc), severity="ERROR")
+        logging.exception("File failed")
+        result["status"] = "FAILED"
+    return finish()
 
 
-# Test the script
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    for name in ("file", "in_dir", "out_dir"):
+        ap.add_argument("--" + name, required=True)
+    ap.add_argument("--target_obs", default="cell_type")
+    ap.add_argument("--keep_all_obs", choices=["True", "False"], default="True")
+    ap.add_argument("--donor_obs_keys", nargs="+", default=["donor_id"])
+    ap.add_argument("--unknown-values", nargs="*", default=[])
+    ap.add_argument("--input-namespace", default="")
+    ap.add_argument("--min-donor-cells", type=int, default=200)
+    ap.add_argument("--cells-per-metacell", type=int, default=200)
+    ap.add_argument("--min-metacells", type=int, default=5)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--min-iter", type=int, default=10)
+    ap.add_argument("--max-iter", type=int, default=100)
+    ap.add_argument("--convergence-epsilon", type=float, default=1e-3)
+    ap.add_argument("--result-json")
+    ap.add_argument("--keep-assignment-cache", action="store_true", help="Keep completed-file checkpoints for debugging")
+    args = ap.parse_args()
+    if args.min_donor_cells < 20 or args.cells_per_metacell < 1 or args.min_metacells < 2:
+        ap.error("Require min-donor-cells >= 20, cells-per-metacell >= 1, min-metacells >= 2")
+    if args.min_iter < 1 or args.max_iter < args.min_iter or args.convergence_epsilon <= 0:
+        ap.error("Invalid iteration/convergence parameters")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+    try:
+        result = process(args)
+    except Exception as exc:
+        logging.exception("Unable to start")
+        result = dict(status="FAILED", retryable=False, events=[dict(code="STARTUP_FAILED", severity="ERROR", message=repr(exc))])
+        if args.result_json:
+            atomic_json(args.result_json, result)
+    return 1 if result["status"] == "FAILED" else 0
 
-'''
-python SEACell_process.py \
---file ./brain/cerebral_cortex/alzheimer_disease/gse147528_brain_cerebral_cortex_alzheimer_disease_snRNA_entorhinalcortex_annot_partition_0.h5ad \
---in_dir ./braincellatlas_partitioned_raw_data \
---out_dir ./braincellatlas_processed_data_test \
---target_obs "cell_type" \
---keep_all_obs True \
---donor_obs_keys "donor_ID" "pid" \
---input_data_is_log_normalized False
 
-'''
+if __name__ == "__main__":
+    sys.exit(main())

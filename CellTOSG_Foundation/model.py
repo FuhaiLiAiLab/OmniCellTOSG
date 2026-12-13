@@ -450,7 +450,9 @@ class CellTOSG_Foundation(nn.Module):
         num_entity,
         text_input_dim,
         omic_input_dim,
+        omic_fusion_dim,
         cross_fusion_output_dim,
+        graph_input_dim,
         text_encoder,
         rna_seq_encoder,
         prot_seq_encoder,
@@ -479,8 +481,9 @@ class CellTOSG_Foundation(nn.Module):
         self.name_linear_transform = nn.Linear(text_input_dim, text_input_dim)
         self.desc_linear_transform = nn.Linear(text_input_dim, text_input_dim)
         self.seq_linear_transform = nn.Linear(text_input_dim, text_input_dim)
-        self.omic_linear_transform = nn.Linear(omic_input_dim, omic_input_dim)
-        self.cross_modal_fusion = nn.Linear(text_input_dim * 3 + omic_input_dim, cross_fusion_output_dim)
+        self.omic_linear_transform = nn.Linear(omic_input_dim, omic_fusion_dim)
+        self.cross_modal_fusion = nn.Linear(text_input_dim * 3 + omic_fusion_dim, cross_fusion_output_dim)
+        self.omic_residual_transform = nn.Linear(omic_input_dim, graph_input_dim)
 
         # Add MLP layers for entity interaction flow
         dims = [num_entity] + entity_mlp_dims + [num_entity]
@@ -510,6 +513,7 @@ class CellTOSG_Foundation(nn.Module):
         else:
             raise ValueError(loss)
 
+
         if random_negative_sampling:
             self.negative_sampler = random_negative_sampler
         else:
@@ -525,7 +529,7 @@ class CellTOSG_Foundation(nn.Module):
         # Reset all linear transforms
         for transform in [self.name_linear_transform, self.desc_linear_transform,
                           self.seq_linear_transform, self.omic_linear_transform,
-                          self.cross_modal_fusion]:
+                          self.cross_modal_fusion, self.omic_residual_transform]:
             transform.reset_parameters()
         
         # Reset entity MLP layers
@@ -538,6 +542,16 @@ class CellTOSG_Foundation(nn.Module):
 
     def forward(self, x, edge_index):
         return self.encoder(x, edge_index)
+
+    def apply_entity_mlp(self, z, batch_size, num_entity):
+        feature_dim = z.size(-1)
+        z = z.view(batch_size, num_entity, feature_dim)
+        z = z.permute(0, 2, 1).reshape(batch_size * feature_dim, num_entity)
+        for mlp in self.entity_mlp_layers:
+            z = mlp(z)
+        z = self.layer_norm(z)
+        z = z.view(batch_size, feature_dim, num_entity).permute(0, 2, 1)
+        return z.reshape(batch_size * num_entity, feature_dim)
 
     def train_step(self, data, num_entity, x_name_emb, x_desc_emb, x_bio_emb, optimizer, alpha=0.002,
         batch_size=2 ** 16, grad_norm=1.0
@@ -590,18 +604,13 @@ class CellTOSG_Foundation(nn.Module):
             # **********************************************************************
 
             # ********************** Internal Encoder *******************************
-            z = self.internal_encoder(cross_x, internal_edge_index) + x
+            internal_output = self.internal_encoder(cross_x, internal_edge_index)
+            omic_residual = self.omic_residual_transform(x)
+            z = internal_output + omic_residual
             # **********************************************************************
             
             # ********************** MLP Information Flow *************************
-            # Reshape: (batch*num_entity, feature) → (batch, num_entity)
-            z = z.view(batch_size, num_entity, -1).squeeze(-1)
-            # Apply MLP on entity dimension
-            for mlp in self.entity_mlp_layers:
-                z = mlp(z)
-            z = self.layer_norm(z)
-            # Expand and flatten: (batch, num_entity) → (batch*num_entity, 1)
-            z = z.reshape(-1, 1)
+            z = self.apply_entity_mlp(z, batch_size, num_entity)
             # **********************************************************************
 
             # ******************* Graph pretraining with link **********************
@@ -671,15 +680,13 @@ class CellTOSG_Foundation(nn.Module):
         # **********************************************************************
 
         # ********************** Internal Encoder *******************************
-        z = self.internal_encoder(cross_x, internal_edge_index) + x
+        internal_output = self.internal_encoder(cross_x, internal_edge_index)
+        omic_residual = self.omic_residual_transform(x)
+        z = internal_output + omic_residual
         # **********************************************************************
 
        # ********************** MLP Information Flow *************************
-        z = z.view(batch_size, num_entity, -1).squeeze(-1)
-        for mlp in self.entity_mlp_layers:
-            z = mlp(z)
-        z = self.layer_norm(z)
-        z = z.reshape(-1, 1)
+        z = self.apply_entity_mlp(z, batch_size, num_entity)
         # **********************************************************************
 
         z = self.encoder(z, edge_index)
