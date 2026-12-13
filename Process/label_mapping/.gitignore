@@ -1,0 +1,6 @@
+*
+!.gitignore
+!*.py
+!tests/
+tests/*
+!tests/test_*.py

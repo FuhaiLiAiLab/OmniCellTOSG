@@ -8,7 +8,7 @@ from functools import lru_cache
 
 
 def _clean_str(x) -> str:
-    if x is None:
+    if x is None or pd.isna(x):
         return ""
     s = str(x).strip()
     if s == "" or s.lower() == "nan":
@@ -35,9 +35,12 @@ def _to_int_list(values) -> list[int]:
         return out
     for v in values:
         try:
-            out.append(int(v))
-        except Exception:
-            continue
+            index = int(v)
+            if isinstance(v, bool) or float(v) != index:
+                raise ValueError("Noninteger index")
+            out.append(index)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid BMG column index: {v!r}") from exc
     return out
 
 
@@ -65,7 +68,7 @@ def load_bmg_feature_list(
             bad = [i for i in name_indices if i < 0 or i >= n_col]
             if bad:
                 raise ValueError(f"Out-of-range indices for feature_name={fname}: {bad}")
-            feature_name_to_indices[fname] = name_indices
+            feature_name_to_indices.setdefault(fname, []).extend(name_indices)
 
         for item in rec.get("ensembl_gene_ids", []) or []:
             ens = normalize_ensembl_gene_id(item.get("id", ""))
@@ -77,9 +80,10 @@ def load_bmg_feature_list(
             if bad:
                 raise ValueError(f"Out-of-range indices for ensembl_id={ens}: {bad}")
 
-            ensembl_to_indices[ens] = idxs
+            ensembl_to_indices.setdefault(ens, []).extend(idxs)
 
-    return feature_name_to_indices, ensembl_to_indices
+    return ({key: list(dict.fromkeys(indices)) for key, indices in feature_name_to_indices.items()},
+            {key: list(dict.fromkeys(indices)) for key, indices in ensembl_to_indices.items()})
 
 
 def generate_mapping_table_from_csv(
@@ -119,7 +123,7 @@ def generate_mapping_table_from_csv(
         for idx in idxs:
             records.append({"index": int(idx), "original_index": sj})
 
-    out_df = pd.DataFrame.from_records(records)
+    out_df = pd.DataFrame.from_records(records, columns=["index", "original_index"])
     out_df.to_csv(output_path, index=False)
     print(f"Mapping table written to {output_path} ({len(out_df)} rows)")
 
@@ -129,6 +133,7 @@ def generate_mapping_table_from_h5ad_single(
     bmg_feature_list_json: str,
     output_path: str,
     n_col: int,
+    adata=None,
 ) -> None:
     """
     Use adata.var.index (gene symbol) to lookup indices via feature_name.
@@ -139,7 +144,8 @@ def generate_mapping_table_from_h5ad_single(
     feature_name_to_indices, _ = load_bmg_feature_list(bmg_feature_list_json, n_col=n_col)
 
     print(f"Loading {h5ad_path} ...")
-    adata = ad.read_h5ad(h5ad_path)
+    if adata is None:
+        adata = ad.read_h5ad(h5ad_path)
     if adata.var.index.duplicated().any():
         raise ValueError(f"Found duplicated gene names in {h5ad_path}")
 
@@ -156,6 +162,25 @@ def generate_mapping_table_from_h5ad_single(
         for idx in idxs:
             records.append({"index": int(idx), "original_index": key})
 
-    out_df = pd.DataFrame.from_records(records)
+    out_df = pd.DataFrame.from_records(records, columns=["index", "original_index"])
     out_df.to_csv(output_path, index=False)
     print(f"Mapping table written to {output_path} ({len(out_df)} rows)")
+
+
+def mapping_for_profile(profile, feature_reference, n_col, var_reference=None):
+    """Return an in-memory mapping; profile selection never depends on platform names."""
+    names, ensembl = load_bmg_feature_list(str(feature_reference), n_col)
+    if profile == "gene_symbol":
+        return names
+    if profile == "ensembl":
+        return ensembl
+    if profile != "soma_joinid":
+        raise ValueError(f"Unsupported mapping profile: {profile}")
+    frame = pd.read_csv(var_reference, dtype=str, usecols=["feature_id", "soma_joinid"])
+    mapping = {}
+    for feature_id, soma_joinid in frame[["feature_id", "soma_joinid"]].itertuples(index=False, name=None):
+        key = _clean_str(soma_joinid)
+        indices = ensembl.get(normalize_ensembl_gene_id(feature_id), [])
+        if key and indices:
+            mapping.setdefault(key.upper(), []).extend(indices)
+    return {key: list(dict.fromkeys(indices)) for key, indices in mapping.items()}
