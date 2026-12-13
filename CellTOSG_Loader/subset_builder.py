@@ -32,7 +32,7 @@ class CellTOSGSubsetBuilder:
         self.root = root
         self.bmg_gene_index_csv = os.path.join(root, "bmg_gene_index.csv")
         self.metadata_path = os.path.join(root, "cell_metadata_with_mappings.parquet")
-        self.matrix_root = os.path.join(root, "expression_matrix")
+        self.matrix_root = root
         self.df_all = pd.read_parquet(self.metadata_path)
         self.last_query_result = None
         self.last_query_conditions = None

@@ -47,7 +47,7 @@ class CellTOSGDataLoader:
         self.output_dir = output_dir
 
         self.query = CellTOSGSubsetBuilder(root=self.root)
-        print("Welcome to use CellTOSGDataset V2.1.0.")
+        print("Welcome to use CellTOSGDataset V2.2.0.")
         print(f"[CellTOSGDataset] Initialized with root: {self.root}")
         print("[CellTOSGDataset] Previewing sample distribution:")
         self.df_preview = self.query.view(self.conditions)
