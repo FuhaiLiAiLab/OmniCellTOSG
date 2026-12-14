@@ -61,15 +61,17 @@ huggingface-cli download FuhaiLiAiLab/OmniCellTOSG_Dataset --repo-type dataset -
 
 ## 🗂️ Dataset Structure
 ```
-OmniCellTOSG_Dataset/
+OmniCellTOSG_dataset/
 ├── expression_matrix/
-│ ├── braincellatlas_brain_part_0.npy
-│ ├── braincellatlas_brain_part_1.npy
-│ ├── cellxgene_blood_part_0.npy
-│ ├── cellxgene_blood_part_1.npy
-│ ├── cellxgene_lung_part_0.npy
-│ ├── cellxgene_small_intestine_part_0.npy
-│ └── ... (additional *.npy shards)
+│   ├── Brain_Cell_Atlas_cf90d4de6d/
+│   │   └── Brain_Cell_Atlas_cf90d4de6d_Brain_part_000096_20261027_001.npy
+│   ├── CellxGene/
+│   │   └── CellxGene_heart_part_000081_20261027_001.npy
+│   ├── GEO/
+│   │   └── GEO_blood_part_000002_20261027_001.npy
+│   └── Human_Cell_Atlas_ea2c0995bf/
+│       └── Human_Cell_Atlas_ea2c0995bf_pancreas_part_000003_20261027_001.npy
+├── bmg_gene_index.csv
 ├── cell_metadata_with_mappings.csv
 ├── cell_metadata_with_mappings.parquet
 ├── edge_index.npy
@@ -176,7 +178,7 @@ x_name_emb, x_desc_emb, x_bio_emb = pre_embed_text(args, dataset, pretrain_model
 ```
 
 ### 🔧 Parameters (`CellTOSGDataLoader`)
-- **root** *(str, required)* — Filesystem path to the dataset root (e.g., `../OmniCellTOSG/CellTOSG_dataset_v2`).
+- **root** *(str, required)* — Filesystem path to the dataset root (e.g., `../OmniCellTOSG/CellTOSG_dataset`).
 - **conditions** *(dict, required)* — Metadata filters used to subset rows  
   (e.g., `{"tissue_general": "brain", "disease": "Alzheimer's disease"}`).
 - **task** *(str, required)* — Downstream task type: `"disease"` | `"sex"` | `"cell_type"`.
@@ -200,17 +202,18 @@ x_name_emb, x_desc_emb, x_bio_emb = pre_embed_text(args, dataset, pretrain_model
   - `"combat_seq"`: apply ComBat-Seq
 - **output_dir** *(str, optional)* — Directory for loader outputs (extracted expression matrix, label，splits).
 
-> **Returns**:
-> - `extract_mode="inference"`:  
->   - `dataset.data`: `pandas.DataFrame`  
->   - `dataset.labels`: `pandas.DataFrame`  
->   - `dataset.metadata`: `pandas.DataFrame`
-> - `extract_mode="train"`:  
->   - `dataset.data`: `dict` (`{"train": X_train, "test": X_test}`)  
->   - `dataset.labels`: `dict` (`{"train": y_train, "test": y_test}`)  
->   - `dataset.metadata`: `dict` (`{"train": meta_train, "test": meta_test}`)
-> - `edge_index`, `internal_edge_index`, `ppi_edge_index`: graph topological information  
-> - Either raw text/sequence fields (`s_name`, `s_desc`, `s_bio`) **or** their precomputed embeddings (`x_name_emb`, `x_desc_emb`, `x_bio_emb`), returned according to the `train_text`/`train_bio` flags.
+> **Returns:**
+>
+> In `inference` mode, each attribute contains all selected samples. In `train` mode, each attribute is a dictionary with keys `"train"` and `"test"`.
+>
+> | Attribute | `inference` | `train` (value for each key) |
+> | --- | --- | --- |
+> | `dataset.data` (`X`) | `pandas.DataFrame` | 2D array-like expression matrix, e.g. `X["train"][:5, :5]` |
+> | `dataset.labels` (`Y`) | `pandas.DataFrame` | Array-like labels, e.g. `Y["train"][:5]` |
+> | `dataset.metadata` (`metadata`) | `pandas.DataFrame` | `pandas.DataFrame`, e.g. `metadata["train"].iloc[:5, :5]` |
+>
+> In both modes, `dataset.edge_index` holds the full graph. Internal and PPI edges are available through `dataset.internal_edge_index` and `dataset.ppi_edge_index`.
+> The `train_text` and `train_bio` flags independently control whether the loader provides raw text and sequences or precomputed embeddings. The example calls `pre_embed_text(...)` to prepare the three embedding outputs.
 
 ---
 
